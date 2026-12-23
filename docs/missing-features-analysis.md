@@ -1,5 +1,8 @@
 # Missing features, weighed
 
+[`feature-research.md`](feature-research.md) is the view from outside: what
+specifications, other products and studies suggest building, and what not to.
+
 A complexity-against-usefulness reading of every item in
 [`missing-features.md`](missing-features.md). This is the **second** reading:
 the first was taken at the head that finished milestone 7, and the work it
