@@ -25,6 +25,12 @@ test:
     cargo test -p fehu --no-default-features --tests
     cargo test -p fehu-economy
 
+# The economy API end to end against the release server: rules, races, a fixed
+# random walk whose answers bifrost's and galdr's economies must match, kills.
+economy:
+    cargo build --release -p fehu-economy
+    python3 crates/fehu-economy/tests/economy.py fehu=target/release/fehu-economy
+
 # clippy with -D warnings on all targets and feature sets, plus rustfmt check.
 lint:
     cargo fmt --all -- --check
@@ -66,4 +72,4 @@ ui-check:
     git diff --exit-code -- crates/fehu-economy/static
 
 # Everything CI would run. `ui-check` needs Node; the Rust recipes do not.
-ci: lint build test wasm ui-check
+ci: lint build test economy wasm ui-check
