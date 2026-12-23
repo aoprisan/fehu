@@ -38,15 +38,23 @@
 //! 2. The command is applied. Every apply path validates before it mutates,
 //!    so a refused command leaves nothing behind and is not journaled: a
 //!    retry of a refusal is simply tried again.
-//! 3. The entry is appended and flushed, and only then is the caller
-//!    answered. If the append fails, the journal is [`Journal::broken`] —
+//! 3. The entry is appended, and a flush of it asked for. The market goes on
+//!    with its next job; the caller is answered when the flush has landed.
+//!    If the append or the flush fails, the journal is [`Journal::broken`] —
 //!    memory is ahead of disk and must not be served as committed — and
 //!    every later mutation is refused until the process is restarted.
 //!
 //! # Durability
 //!
 //! An entry a client is waiting on is `fsync`ed before it is acknowledged,
-//! so an acknowledged command is on disk. The engine's [`Command::Step`] is
+//! so an acknowledged command is on disk. The flush runs on a thread of its
+//! own, not in the market's job, and covers everything appended before it
+//! began: commands that arrive while one flush runs share the next, so a
+//! busy market makes one flush for many commands and a quiet one still makes
+//! one each. Nothing else the market answers runs ahead of the disk either:
+//! [`crate::market::MarketHandle`] holds a read's answer until every entry
+//! the read could have seen is flushed, or a consumer could be told of an
+//! outbox fact that a crash then takes back. The engine's [`Command::Step`] is
 //! not: nobody is waiting on it, and the appends are sequential, so the next
 //! acknowledged command flushes every step before it. What a crash can lose
 //! is therefore only steps that no acknowledged command depended on, which
@@ -70,12 +78,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fehu::ledger::WalletId;
 use fehu::{Order, Owner, Timestamp, TraderId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::account::{AccountId, AccountStatus, UserId};
 use crate::api::ApiError;
@@ -758,13 +768,15 @@ struct Header {
 /// nothing for a journal to add to a market that is thrown away.
 pub struct Journal {
     path: Option<PathBuf>,
-    file: Option<std::fs::File>,
+    file: Option<Arc<std::fs::File>>,
     seq: u64,
     /// Entries written since the snapshot the file follows, so truncating
     /// after the next snapshot does not have to read the file back.
     pending: Vec<JournalEntry>,
-    /// Appended but not yet flushed to disk.
-    unsynced: bool,
+    /// The thread that flushes the file, while there is one.
+    flusher: Option<Flusher>,
+    /// The last sequence a flush was asked for.
+    asked: u64,
     /// Set once an append has failed. The market is then ahead of the disk,
     /// so it refuses to change any further.
     broken: Option<String>,
@@ -806,7 +818,8 @@ impl Journal {
             file: None,
             seq,
             pending: Vec::new(),
-            unsynced: false,
+            flusher: None,
+            asked: 0,
             broken: None,
         }
     }
@@ -824,6 +837,7 @@ impl Journal {
             .create(true)
             .append(true)
             .open(path)?;
+        let flusher = Flusher::start()?;
         if fresh {
             let header = Header {
                 journal: JOURNAL_VERSION,
@@ -834,14 +848,16 @@ impl Journal {
                 "{}",
                 serde_json::to_string(&header).unwrap_or_default()
             )?;
-            file.sync_data()?;
+            file.sync_all()?;
+            sync_parent(path)?;
         }
         Ok(Self {
             path: Some(path.to_path_buf()),
-            file: Some(file),
+            file: Some(Arc::new(file)),
             seq,
             pending: Vec::new(),
-            unsynced: false,
+            flusher: Some(flusher),
+            asked: 0,
             broken: None,
         })
     }
@@ -852,10 +868,22 @@ impl Journal {
         self.path.is_some()
     }
 
-    /// Why the journal stopped taking appends, if it did.
+    /// Why the journal stopped taking appends, if it did: an append failed,
+    /// or a flush did.
     #[must_use]
-    pub fn broken(&self) -> Option<&str> {
-        self.broken.as_deref()
+    pub fn broken(&self) -> Option<String> {
+        let flush = || self.flusher.as_ref()?.done.borrow().failed.clone();
+        self.broken.clone().or_else(flush)
+    }
+
+    /// Wait on this for everything appended so far to be on disk. See
+    /// [`Flushed::landed`].
+    #[must_use]
+    pub fn flushed(&self) -> Flushed {
+        Flushed {
+            seq: self.asked,
+            done: self.flusher.as_ref().map(|f| f.done.subscribe()),
+        }
     }
 
     /// Stop taking entries, for `why`.
@@ -892,49 +920,36 @@ impl Journal {
         self.seq
     }
 
-    /// Write `entry` down. `durable` flushes it to the platter, which is what
-    /// makes an acknowledgement mean something; the engine's step does not
-    /// need it, because the next durable append flushes it too.
+    /// Write `entry` down. `durable` asks for a flush of it, which
+    /// [`Journal::flushed`] waits for and which is what makes an
+    /// acknowledgement mean something; the engine's step does not need one,
+    /// because the next durable append flushes it too.
     ///
     /// # Errors
-    /// The write or the flush. A failure is remembered: the market is then
-    /// ahead of the disk and must not accept anything more.
+    /// The write. A failure is remembered: the market is then ahead of the
+    /// disk and must not accept anything more.
     pub fn append(&mut self, entry: &JournalEntry, durable: bool) -> Result<(), JournalError> {
         // A journal with no file keeps nothing at all: the market it belongs
         // to is thrown away at shutdown, and holding every entry it ever saw
         // would be a leak the length of the process.
-        let Some(file) = self.file.as_mut() else {
+        let Some(file) = &self.file else {
             return Ok(());
         };
-        let line = serde_json::to_string(entry).map_err(|e| JournalError::Format {
+        let mut line = serde_json::to_vec(entry).map_err(|e| JournalError::Format {
             line: 0,
             error: e.to_string(),
         })?;
-        let mut write = || -> std::io::Result<()> {
-            writeln!(file, "{line}")?;
-            if durable {
-                file.sync_data()?;
-            }
-            Ok(())
-        };
-        if let Err(e) = write() {
+        line.push(b'\n');
+        if let Err(e) = (&**file).write_all(&line) {
             self.stop(e.to_string());
             return Err(JournalError::Io(e));
         }
-        self.unsynced = !durable;
+        if durable && let Some(flusher) = &self.flusher {
+            self.asked = entry.seq;
+            // A flusher that is gone has said why on `done`.
+            let _ = flusher.ask.send((entry.seq, Arc::clone(file)));
+        }
         self.pending.push(entry.clone());
-        Ok(())
-    }
-
-    /// Flush anything appended without a flush of its own.
-    pub fn sync(&mut self) -> Result<(), JournalError> {
-        if !self.unsynced {
-            return Ok(());
-        }
-        if let Some(file) = self.file.as_mut() {
-            file.sync_data()?;
-        }
-        self.unsynced = false;
         Ok(())
     }
 
@@ -951,32 +966,118 @@ impl Journal {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");
         let tmp = path.with_file_name(name);
-        {
-            let mut file = std::fs::File::create(&tmp)?;
-            let header = Header {
-                journal: JOURNAL_VERSION,
-                after_seq: seq,
-            };
-            writeln!(
-                file,
-                "{}",
-                serde_json::to_string(&header).unwrap_or_default()
-            )?;
-            for entry in &self.pending {
-                writeln!(file, "{}", serde_json::to_string(entry).unwrap_or_default())?;
-            }
-            file.sync_all()?;
+        let header = Header {
+            journal: JOURNAL_VERSION,
+            after_seq: seq,
+        };
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(&header).unwrap_or_default()
+        )?;
+        for entry in &self.pending {
+            writeln!(file, "{}", serde_json::to_string(entry).unwrap_or_default())?;
         }
+        let file = file.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
         std::fs::rename(&tmp, &path)?;
-        self.file = Some(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?,
-        );
-        self.unsynced = false;
+        // This is the file at `path` from here on, so it is the one to append
+        // to: the old one no longer has a name, and what went there would be
+        // gone after a restart.
+        self.file = Some(Arc::new(file));
+        if let Err(e) = sync_parent(&path) {
+            // Which of the two files a crash would leave is anyone's guess.
+            self.stop(e.to_string());
+            return Err(JournalError::Io(e));
+        }
+        if let Some(flusher) = &self.flusher {
+            // Every entry is in the snapshot or in the file just flushed.
+            let asked = self.asked;
+            flusher.done.send_modify(|d| d.seq = d.seq.max(asked));
+        }
         Ok(())
     }
+}
+
+/// How far the disk has got.
+#[derive(Debug, Default)]
+struct Landed {
+    seq: u64,
+    failed: Option<String>,
+}
+
+/// The thread that flushes the journal, and what it was asked and has done.
+/// It ends when the journal is dropped, or at the first flush that fails.
+struct Flusher {
+    ask: std::sync::mpsc::Sender<(u64, Arc<std::fs::File>)>,
+    done: Arc<watch::Sender<Landed>>,
+}
+
+impl Flusher {
+    fn start() -> std::io::Result<Self> {
+        let (ask, asked) = std::sync::mpsc::channel::<(u64, Arc<std::fs::File>)>();
+        let done = Arc::new(watch::Sender::new(Landed::default()));
+        let report = Arc::clone(&done);
+        std::thread::Builder::new()
+            .name("journal-flush".into())
+            .spawn(move || {
+                while let Ok(first) = asked.recv() {
+                    // Everything asked for while the last flush ran is in the
+                    // file already, so one flush covers it. A file that was
+                    // replaced meanwhile only makes this one unnecessary.
+                    let (seq, file) = asked.try_iter().last().unwrap_or(first);
+                    let result = file.sync_data();
+                    let failed = result.err().map(|e| e.to_string());
+                    let stop = failed.is_some();
+                    report.send_modify(|d| match failed {
+                        None => d.seq = d.seq.max(seq),
+                        Some(why) => d.failed = Some(why),
+                    });
+                    if stop {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self { ask, done })
+    }
+}
+
+/// A point in the journal, to wait for. From [`Journal::flushed`].
+#[derive(Debug)]
+pub struct Flushed {
+    seq: u64,
+    done: Option<watch::Receiver<Landed>>,
+}
+
+impl Flushed {
+    /// Wait until every entry up to this point is on disk.
+    ///
+    /// # Errors
+    /// The flush failed, so it may not be, and never will be known to be.
+    pub async fn landed(self) -> Result<(), String> {
+        let Some(mut done) = self.done else {
+            return Ok(());
+        };
+        match done
+            .wait_for(|d| d.seq >= self.seq || d.failed.is_some())
+            .await
+        {
+            Ok(d) if d.seq >= self.seq => Ok(()),
+            Ok(d) => Err(d.failed.clone().unwrap_or_default()),
+            Err(_) => Err("the journal is closed".into()),
+        }
+    }
+}
+
+/// Flush the directory `path` is in, without which a file created or renamed
+/// there may not be there after a power cut.
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    if cfg!(unix) {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        std::fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Read the entries in a journal file, oldest first.
@@ -1045,7 +1146,9 @@ impl Market {
     /// the first time.
     ///
     /// This is the only way anything in the market changes from outside it.
-    /// See the module docs for the order the steps run in and why.
+    /// See the module docs for the order the steps run in and why. The entry
+    /// is written but not yet flushed when this returns: send commands
+    /// through [`crate::market::MarketHandle::command`], which waits for it.
     ///
     /// # Errors
     /// Whatever the command was refused with. A refusal changes nothing and
@@ -1059,7 +1162,7 @@ impl Market {
         command: Command,
     ) -> Result<Outcome, ApiError> {
         if let Some(why) = self.journal.broken() {
-            return Err(ApiError::journal_broken(why));
+            return Err(ApiError::journal_broken(&why));
         }
         let payload_hash = command.payload_hash();
         if let Some(key) = idempotency_key.as_deref()
@@ -1101,8 +1204,8 @@ impl Market {
             self.discard_facts();
             return Err(ApiError::journal_broken(&e.to_string()));
         }
-        // Only now: the outbox is a log of what was committed, so nothing
-        // reaches it before the command that caused it is on disk.
+        // Only now: the outbox is a log of what was committed. Nobody is
+        // told of it before the flush lands (`MarketHandle`).
         self.commit_facts(entry.seq, at.0, wall_ms);
         if let Some(key) = idempotency_key {
             self.commands.record(CommandRecord {
@@ -2312,13 +2415,39 @@ mod tests {
         let mut journal = Journal::open(&path, 7).unwrap();
         journal.append(&entry(8, halt("ACME")), true).unwrap();
         journal.append(&entry(9, Command::Step), false).unwrap();
-        journal.sync().unwrap();
         let back = read(&path).unwrap();
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].seq, 8);
         assert_eq!(back[0].command.kind(), "halt");
         assert_eq!(back[1].command.kind(), "step");
         assert_eq!(back[1].at_ms, 9_000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_flush_covers_what_came_before_it_and_a_failed_one_stops_the_journal() {
+        let dir = TempDir::new("fehu-journal");
+        let path = dir.path().join("j");
+        let mut journal = Journal::open(&path, 0).unwrap();
+        assert_eq!(journal.flushed().landed().await, Ok(()), "nothing asked");
+        let points: Vec<_> = (1..=20)
+            .map(|seq| {
+                journal.append(&entry(seq, halt("ACME")), true).unwrap();
+                journal.flushed()
+            })
+            .collect();
+        // The snapshot has them, so nobody waits for a file that is gone.
+        journal.truncate_to(20).unwrap();
+        for point in points {
+            assert_eq!(point.landed().await, Ok(()));
+        }
+
+        // A device that takes writes and cannot be flushed.
+        let null = std::fs::OpenOptions::new().write(true).open("/dev/null");
+        journal.file = Some(Arc::new(null.unwrap()));
+        journal.append(&entry(21, halt("ACME")), true).unwrap();
+        assert!(journal.flushed().landed().await.is_err());
+        assert!(journal.broken().is_some());
     }
 
     #[test]

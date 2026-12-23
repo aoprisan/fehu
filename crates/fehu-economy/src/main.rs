@@ -111,6 +111,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "ready"
         );
     }
+    // Before anyone is served: a journal is replayed onto a snapshot, so one
+    // without it is worth nothing, and what a new market acknowledged until
+    // its first autosave would be lost with it. On a restart this also leaves
+    // behind a last entry the process stopped in the middle of writing, which
+    // nothing may be appended to.
+    if let Some(path) = app.options.state_file.as_deref() {
+        save::write(&app, path).await?;
+    }
     tracing::info!(elapsed_ms = t0.elapsed().as_millis(), "warm-up done");
 
     tokio::spawn(engine::run(Arc::clone(&app), Duration::from_millis(250)));

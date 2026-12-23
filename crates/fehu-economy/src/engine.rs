@@ -30,32 +30,26 @@ pub async fn advance_to(app: &App, target: Timestamp) -> u64 {
     let started = Instant::now();
     let total = app
         .market
-        .call_async(move |m| {
-            Box::pin(async move {
-                m.run_command(
-                    Principal::Engine,
-                    None,
-                    target,
-                    wall_now_ms(),
-                    Command::Step,
-                )
-                .await
-            })
-        })
-        .await
-        .ok()
-        .and_then(|out| match out {
-            Ok(out) => out.body.get("ticks").and_then(serde_json::Value::as_u64),
-            Err(e) => {
-                // The one place a step can be refused: the journal stopped
-                // taking entries, so the market must stop changing. Said
-                // once a second at most, and loudly, because the server is
-                // now serving reads and nothing else.
-                tracing::error!(error = %e.message(), "engine step refused");
-                None
-            }
-        })
-        .unwrap_or(0);
+        .command(
+            Principal::Engine,
+            None,
+            target,
+            wall_now_ms(),
+            Command::Step,
+        )
+        .await;
+    let total = match total {
+        Ok(out) => out.body.get("ticks").and_then(serde_json::Value::as_u64),
+        Err(e) => {
+            // The one place a step can be refused: the journal stopped
+            // taking entries, so the market must stop changing. Said
+            // once a second at most, and loudly, because the server is
+            // now serving reads and nothing else.
+            tracing::error!(error = %e.message(), "engine step refused");
+            None
+        }
+    }
+    .unwrap_or(0);
     // Timed around the whole job, not just the simulators: what matters is
     // how long the market spends on the step rather than on orders.
     app.metrics.engine_step(started.elapsed());

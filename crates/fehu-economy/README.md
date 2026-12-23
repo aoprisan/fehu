@@ -364,6 +364,14 @@ is an append-only **command journal**, and every change is written there and
 flushed *before* the response goes out. Nothing this server has acknowledged
 is lost, whatever stops it.
 
+Commands that arrive while one flush runs share the next one. On a machine
+that flushes in 0.4 ms that took transfers from about 1,900 to 5,900 a second
+with 32 clients and from 1,650 to 6,450 with 128. One client alone waits about
+0.2 ms longer, because the flush happens on another thread. Reads that go
+through the market also wait for the flush, so none shows what a crash could
+take back. The first snapshot is written before the server takes its first
+request, so there is always one for the journal to be replayed onto.
+
 It journals the **commands**, not their effects, which the simulator's
 determinism makes exact: the checkpoint plus the commands after it, applied
 in order, is the state that was acknowledged. Each entry carries the request

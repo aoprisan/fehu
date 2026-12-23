@@ -70,7 +70,8 @@ use crate::account::{
     Account, AccountId, LedgerEntry, LedgerKind, MAX_BALANCE_CENTS, MoneyError, Player, User,
     UserId, check_transfer, settlement_draft,
 };
-use crate::actor::{Actor, Gone};
+use crate::actor::{Actor, BoxFuture, Gone};
+use crate::api::ApiError;
 use crate::auth::Keyring;
 use crate::catalog::{
     Catalog, CatalogError, CatalogItem, ConsumeReceipt, GoodsError, PurchaseReceipt,
@@ -4719,6 +4720,79 @@ pub struct Subscription {
     pub gap: bool,
 }
 
+/// The address of the market actor, and the promise that goes with it: what
+/// the market answers is on disk.
+///
+/// The market does not wait for the disk itself, so that the commands behind
+/// one can run and share its flush ([`crate::journal`], "Durability").
+/// Waiting is done here, after the job and outside the actor: for whatever
+/// was journaled by the time the job had run, because the job may have seen
+/// it. With no flush under way that is no wait at all.
+#[derive(Clone)]
+pub struct MarketHandle(Actor<Market>);
+
+impl MarketHandle {
+    /// [`Actor::call`].
+    ///
+    /// Answers even if the flush failed: the market is then as it was and
+    /// refuses every change, and reading it still works.
+    pub async fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Market) -> R + Send + 'static,
+    ) -> Result<R, Gone> {
+        let (answer, flushed) = self.0.call(|m| (f(m), m.journal.flushed())).await?;
+        let _ = flushed.landed().await;
+        Ok(answer)
+    }
+
+    /// [`Actor::call_async`], with the same promise as [`Self::call`].
+    pub async fn call_async<R: Send + 'static>(
+        &self,
+        f: impl for<'a> FnOnce(&'a mut Market) -> BoxFuture<'a, R> + Send + 'static,
+    ) -> Result<R, Gone> {
+        let answer = self.0.call_async(f).await?;
+        // A point after the job, so perhaps a little later than needed.
+        let flushed = self.0.call(|m| m.journal.flushed()).await?;
+        let _ = flushed.landed().await;
+        Ok(answer)
+    }
+
+    /// Run a command, and answer when it is on disk.
+    ///
+    /// # Errors
+    /// Whatever the command was refused with, or that its flush failed: then
+    /// it was applied, but may not be there after a restart, and nothing
+    /// more is accepted until one.
+    pub async fn command(
+        &self,
+        principal: crate::journal::Principal,
+        key: Option<String>,
+        at: Timestamp,
+        wall_ms: i64,
+        command: crate::journal::Command,
+    ) -> Result<crate::journal::Outcome, ApiError> {
+        // Nobody waits for a step, and the next flush takes it along.
+        let wait = !matches!(command, crate::journal::Command::Step);
+        let (outcome, flushed) = self
+            .0
+            .call_async(move |m| {
+                Box::pin(async move {
+                    let outcome = m.run_command(principal, key, at, wall_ms, command).await;
+                    (outcome, m.journal.flushed())
+                })
+            })
+            .await?;
+        if wait {
+            // A refusal waits too: it may be what an earlier command caused.
+            let landed = flushed.landed().await;
+            if outcome.is_ok() {
+                landed.map_err(|why| ApiError::journal_broken(&why))?;
+            }
+        }
+        outcome
+    }
+}
+
 /// Shared application state: the addresses of the actors, and what is
 /// published for reading without one. See the module docs.
 pub struct App {
@@ -4728,7 +4802,7 @@ pub struct App {
     /// When a move halts a symbol, and for how long.
     pub halts: HaltPolicy,
     /// The market actor. Every change to money or to a book is a job here.
-    pub market: Actor<Market>,
+    pub market: MarketHandle,
     /// The symbol table, as the market last published it.
     listings: watch::Receiver<Arc<Listings>>,
     /// Keys and trader owners, as the market last published them.
@@ -5125,7 +5199,7 @@ impl App {
             clock,
             started_at: SystemTime::now(),
             halts: options.halts(),
-            market: Actor::spawn(market),
+            market: MarketHandle(Actor::spawn(market)),
             listings,
             directory,
             stream,
