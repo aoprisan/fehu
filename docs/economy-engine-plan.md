@@ -518,6 +518,10 @@ sequential that flush carries every step before it. So a crash can only lose
 steps that no acknowledged command depended on — and replay reconstructs
 those by stepping to wall time again.
 
+*Later:* the flush left the market's job. It runs on the journal's own thread
+and covers every entry written by then, and the answers wait for it outside
+the actor, so one flush serves many commands (`journal.rs`, "Durability").
+
 The two things the plan asked for that are *not* free: listing a symbol now
 warms its history up inside the market job rather than beside it, because a
 listing is a command like any other and a command is applied by the market

@@ -57,6 +57,11 @@ cargo test -p fehu-economy --test contract
 cargo test -p fehu --no-default-features --tests             # no_std (skips doctests)
 ```
 
+`just economy` runs `crates/fehu-economy/tests/economy.py`: the rules of the
+economy API, races, a fixed sequence of random calls and kills under writes,
+against the release binary. The bifrost and galdr repositories hold the same
+file and backends of their own that must give the same answers.
+
 Feature combinations matter: `std` (default), `serde`, and bare `no_std +
 alloc` are all exercised separately, and clippy runs with `-D warnings` on
 each. A change that only compiles under `--all-features` is broken.
@@ -161,8 +166,9 @@ mutation does, and the reply is a `Committed` — a JSON body plus
 variant and an arm, not a new closure on the market actor.
 
 `Market::run_command` is the funnel: it checks the `Idempotency-Key` index,
-applies the command, appends the entry and `fsync`s it, and only then
-answers. Start-up loads the snapshot and replays the entries after it
+applies the command and appends the entry. The journal's own thread `fsync`s,
+once for every entry written meanwhile, and `MarketHandle` (what `App::market`
+is) answers only when the flush has landed — reads included. Start-up loads the snapshot and replays the entries after it
 (`App::resume`) through that same `apply`, so the live path and the replay
 path cannot drift apart.
 

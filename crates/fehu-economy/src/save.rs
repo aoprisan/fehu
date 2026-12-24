@@ -313,6 +313,7 @@ pub async fn write(app: &App, path: &Path) -> Result<(), SaveError> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, path)?;
+    crate::journal::sync_parent(path)?;
     // Only once the snapshot is in place: the commands up to `seq` are in it
     // now, so the journal no longer has to carry them. A truncation that
     // fails costs nothing but a replay of entries the snapshot already has.

@@ -1190,10 +1190,8 @@ async fn run_at(
     let wall_ms = wall_now_ms();
     let outcome = app
         .market
-        .call_async(move |m| {
-            Box::pin(async move { m.run_command(principal, key, at, wall_ms, command).await })
-        })
-        .await??;
+        .command(principal, key, at, wall_ms, command)
+        .await?;
     tracing::info!(
         command = kind,
         seq = outcome.seq,
